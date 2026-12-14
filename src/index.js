@@ -1,199 +1,145 @@
+// StrongTrack API: gestión de entrenamientos con Express y MySQL
 
-
-//1. Importar los módulos de NPM que necesito
+require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
-const mysql = require("mysql2/promise"); //modulo promesas de mysql2
-const path = require("path"); //modulo propio de express
-const jwt = require('jsonwebtoken');//para usar JWT-autenticacion de usuarios     
-const bcrypt = require("bcrypt");//modulo bcrypt para encriptar contraseñas
-const { clear } = require("console");
+const mysql = require("mysql2/promise");
 
-//2. Crear el servidor web
 const server = express();
-
-//3. Configurar el servidor (permitir que el servidor ecepte peticiones)
 server.use(cors());
-server.use(express.json({limit: "25mb"})); //para limitar el tamaño
+server.use(express.json({ limit: "1mb" }));
 
-//config variables entorno
-require("dotenv").config(); 
-
-//4. Establecemos el puerto de conexion y Arrancamos el servidor en el puerto 
-const serverPort = process.env.PORT;
-server.listen(serverPort, ()=>{
-    console.log("server is running on http://localhost:" + serverPort);
+const pool = mysql.createPool({
+  host: process.env.DB_HOST || "127.0.0.1",
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME || "strongtrack_db",
+  charset: "utf8mb4",
+  dateStrings: true,
+  connectionLimit: 10,
 });
 
-//5. Función para conexión con la DB
-async function getDBConnection(){
-    const connection = await mysql.createConnection({
-        host: "127.0.0.1",
-        user: process.env.DB_USER,
-        password: process.env.DB_PASSWORD,
-        database:  "strongtrack_db"
-    })
-    connection.connect();
-    return connection;
+const REQUIRED_FIELDS = ["fecha", "grupo_muscular", "equipamiento", "series", "repeticiones"];
+const OPTIONAL_FIELDS = ["descripcion", "tiempo_descanso", "fk_usuario"];
+
+function getMissingFields(body) {
+  return REQUIRED_FIELDS.filter((field) => body[field] === undefined || body[field] === null || body[field] === "");
 }
 
+function isValidId(id) {
+  return Number.isInteger(Number(id)) && Number(id) > 0;
+}
 
-//6. ENDPOINTS
-server.get("/strongtrack/entrenamientos", async (req, res) => {
-   const connection = await getDBConnection();
-   const sqlQuery = "SELECT * FROM entrenamientos";
-   const [entrenamientosResult] = await connection.query(sqlQuery);
-    connection.end();
+// GET: todos los entrenamientos
+server.get("/strongtrack/entrenamientos", async (req, res, next) => {
+  try {
+    const [rows] = await pool.query("SELECT * FROM entrenamientos ORDER BY fecha DESC");
+    res.status(200).json({ success: true, count: rows.length, result: rows });
+  } catch (error) {
+    next(error);
+  }
+});
 
-   res.status(200).json({
-    info: {
-        count: entrenamientosResult.length
-    },
-    result: entrenamientosResult
-    
-   });
-
-})
-
-server.get("/strongtrack/entrenamiento/:id", async (req, res) => {
-
-    const connection = await getDBConnection();
-    const {id} = req.params;
-    const sqlQuery = "SELECT * FROM entrenamientos WHERE id = ?";
-    const [entrenamientoResult] = await connection.query(sqlQuery, [id]);
-    connection.end();
-console.log(entrenamientoResult);
-       if (entrenamientoResult.length === 0) {
-        res.status(404).json({
-            success: false,
-            message: "Entrenamiento not found"
-        });
-       } else {
-            res.status(200).json({
-                status: "seccess",
-                result: entrenamientoResult
-        });
-       }
-}) 
-
-server.post("/strongtrack/entrenamiento", async (req, res) => {
-    const connection = await getDBConnection();
-  
-    let fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, fk_usuario;
-  
-    if (!req.body) {
-      res.status(404).json({
-        success: false,
-        message: "Proveide the params"
-      });
-
-    } else {
-      ({ fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, fk_usuario } = req.body);
+// GET: un entrenamiento por id
+server.get("/strongtrack/entrenamientos/:id", async (req, res, next) => {
+  const { id } = req.params;
+  if (!isValidId(id)) {
+    return res.status(400).json({ success: false, message: "El id debe ser un número entero positivo" });
+  }
+  try {
+    const [rows] = await pool.query("SELECT * FROM entrenamientos WHERE id = ?", [id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Entrenamiento no encontrado" });
     }
-  
-    if (!fecha || !grupo_muscular || !equipamiento || !descripcion || !series || !repeticiones || !tiempo_descanso || !fk_usuario) {
-      return res.status(400).json({
-        success: false,
-        message: "Bad params. Provide all params"
-      });
+    res.status(200).json({ success: true, result: rows[0] });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST: crear un entrenamiento
+server.post("/strongtrack/entrenamientos", async (req, res, next) => {
+  const body = req.body || {};
+  const missing = getMissingFields(body);
+  if (missing.length > 0) {
+    return res.status(400).json({ success: false, message: `Faltan campos obligatorios: ${missing.join(", ")}` });
+  }
+  const fields = [...REQUIRED_FIELDS, ...OPTIONAL_FIELDS];
+  const values = fields.map((field) => body[field] ?? null);
+  try {
+    const [result] = await pool.query(
+      `INSERT INTO entrenamientos (${fields.join(", ")}) VALUES (${fields.map(() => "?").join(", ")})`,
+      values
+    );
+    res.status(201).json({ success: true, message: "Entrenamiento creado", id: result.insertId });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PUT: actualizar un entrenamiento
+server.put("/strongtrack/entrenamientos/:id", async (req, res, next) => {
+  const { id } = req.params;
+  if (!isValidId(id)) {
+    return res.status(400).json({ success: false, message: "El id debe ser un número entero positivo" });
+  }
+  const body = req.body || {};
+  const missing = getMissingFields(body);
+  if (missing.length > 0) {
+    return res.status(400).json({ success: false, message: `Faltan campos obligatorios: ${missing.join(", ")}` });
+  }
+  const fields = [...REQUIRED_FIELDS, ...OPTIONAL_FIELDS];
+  const values = fields.map((field) => body[field] ?? null);
+  try {
+    const [result] = await pool.query(
+      `UPDATE entrenamientos SET ${fields.map((field) => `${field} = ?`).join(", ")} WHERE id = ?`,
+      [...values, id]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: "Entrenamiento no encontrado" });
     }
-  
-    const sqlQuery = "INSERT INTO entrenamientos (fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, fk_usuario) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-    const [entrenamientoResult] = await connection.query(sqlQuery, [
-      fecha,
-      grupo_muscular,
-      equipamiento,
-      descripcion,
-      series,
-      repeticiones,
-      tiempo_descanso,
-      fk_usuario
-    ]);
-    connection.end();
-  
-    res.status(201).json({
-      success: true,
-      id: entrenamientoResult.insertId
-    });
-  });
-  
+    res.status(200).json({ success: true, message: "Entrenamiento actualizado", id: Number(id) });
+  } catch (error) {
+    next(error);
+  }
+});
 
-server.put("/strongtrack/entrenamiento/:id", async (req, res) => {
+// DELETE: eliminar un entrenamiento
+server.delete("/strongtrack/entrenamientos/:id", async (req, res, next) => {
+  const { id } = req.params;
+  if (!isValidId(id)) {
+    return res.status(400).json({ success: false, message: "El id debe ser un número entero positivo" });
+  }
+  try {
+    const [result] = await pool.query("DELETE FROM entrenamientos WHERE id = ?", [id]);
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, message: "Entrenamiento no encontrado" });
+    }
+    res.status(200).json({ success: true, message: "Entrenamiento eliminado", id: Number(id) });
+  } catch (error) {
+    next(error);
+  }
+});
 
-    const connection = await getDBConnection();
-    let { id } = req.params;
-    let fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, fk_usuario;
+// Rutas que no existen
+server.use((req, res) => {
+  res.status(404).json({ success: false, message: "Ruta no encontrada" });
+});
 
-    if (!req.body) {
-        res.status(404).json({
-          success: false,
-          message: "Proveide the params"
-        });
-  
-      } else {
-        ({ id } = req.params);
-        ({ fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, fk_usuario } = req.body);
-      }
+// Errores no controlados (base de datos, JSON mal formado...)
+server.use((error, req, res, next) => {
+  console.error(error);
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).json({ success: false, message: "El cuerpo de la petición no es un JSON válido" });
+  }
+  if (error.code === "ER_NO_REFERENCED_ROW_2") {
+    return res.status(400).json({ success: false, message: "El usuario indicado en fk_usuario no existe" });
+  }
+  res.status(500).json({ success: false, message: "Error interno del servidor" });
+});
 
-      if (!fecha || !grupo_muscular || !equipamiento || !descripcion || !series || !repeticiones || !tiempo_descanso) {
-        return res.status(400).json({
-          success: false,
-          message: "Bad params. Provide all params"
-        });
-      }
-
-    const sqlQuery = "UPDATE entrenamientos SET fecha = ?, grupo_muscular = ?, equipamiento = ?, descripcion = ?, series = ?, repeticiones = ?, tiempo_descanso = ? WHERE id = ?";
-    const [entrenamientoResult] = await connection.query(sqlQuery, [fecha, grupo_muscular, equipamiento, descripcion, series, repeticiones, tiempo_descanso, id]);
-   
-    connection.end();
-    console.log("ID recibido:", id);
-    console.log("Resultado de la actualización:", entrenamientoResult);
-
-
-    if (entrenamientoResult.affectedRows === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Entrenamiento not found"
-        });
-      }
-    
-      res.status(200).json({
-        success: true,
-        message: "Entrenamiento updated successfully",
-        id
-      });
-
-})
-
-server.delete("/strongtrack/entrenamiento/:id", async (req, res) => {
-
-    const connection = await getDBConnection();
-    const {id} = req.params;
-    const sqlQuery = "DELETE FROM entrenamientos WHERE id = ?";
-    const [entrenamientoResult] = await connection.query(sqlQuery, [id]);
-
-    connection.end();
-
-    if (entrenamientoResult.affectedRows === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "Entrenamiento not found"
-        });
-      }
-    
-      res.status(200).json({
-        success: true,
-        message: "Entrenamiento delete successfully",
-        id
-      });
-
-
-})
-
-
-
-//Servidor de estaticos
-const staticServerPath = "./web"; //carpeta de mis ficheros html, ruta de la raiz del proyecto
-server.use(express.static(staticServerPath));
-
+const serverPort = process.env.PORT || 4001;
+server.listen(serverPort, () => {
+  console.log(`Servidor en marcha en http://localhost:${serverPort}`);
+});
