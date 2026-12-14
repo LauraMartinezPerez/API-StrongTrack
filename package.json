@@ -1,5 +1,5 @@
 {
-  "name": "servidor-express-js",
+  "name": "strongtrack-api",
   "version": "1.0.0",
   "description": "Servidor basico con Express JS",
   "main": "src/index.js",
